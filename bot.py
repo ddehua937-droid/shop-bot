@@ -14,7 +14,7 @@ from telegram import (
     InlineKeyboardMarkup,
     ReplyKeyboardMarkup
 )
-from telegram.error import BadRequest
+from telegram.error import BadRequest, TelegramError
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -237,6 +237,51 @@ async def log_usage(update: Update, context: ContextTypes.DEFAULT_TYPE):
         print(f"[WARN] 使用记录上报失败 user_id={user.id}: {e}")
 
 
+# ── 发送图片：先让 Telegram 直接抓链接，失败则由机器人下载后上传 ──
+MAX_PHOTO_BYTES = 10 * 1024 * 1024  # Telegram 图片上传上限
+_photo_file_ids = {}  # {图片链接: file_id}，发送成功过的图片直接复用
+
+
+def _download_image(url: str) -> bytes:
+    resp = requests.get(
+        url,
+        timeout=20,
+        headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/124.0 Safari/537.36"}
+    )
+    resp.raise_for_status()
+    ctype = resp.headers.get("Content-Type", "")
+    if not ctype.startswith("image/"):
+        raise ValueError(f"链接不是图片（{ctype or '未知类型'}），请使用图片直链")
+    if len(resp.content) > MAX_PHOTO_BYTES:
+        raise ValueError("图片超过 10MB")
+    return resp.content
+
+
+async def send_photo_safe(context, chat_id, url, caption, reply_markup):
+    """成功返回消息，全部失败返回 None"""
+    try:
+        sent = await context.bot.send_photo(
+            chat_id=chat_id, photo=_photo_file_ids.get(url, url),
+            caption=caption, reply_markup=reply_markup
+        )
+    except TelegramError as e:
+        print(f"[WARN] 图片链接直发失败，改为下载后上传 url={url}: {e}")
+        _photo_file_ids.pop(url, None)
+        try:
+            content = await asyncio.to_thread(_download_image, url)
+            sent = await context.bot.send_photo(
+                chat_id=chat_id, photo=content,
+                caption=caption, reply_markup=reply_markup,
+                write_timeout=60, read_timeout=60
+            )
+        except Exception as e2:
+            print(f"[ERROR] 图片下载/上传失败 url={url}: {e2}")
+            return None
+    if sent.photo:
+        _photo_file_ids[url] = sent.photo[-1].file_id
+    return sent
+
+
 # ── 统一渲染：自动处理 文字⇄图片 之间的切换 ──────────
 async def render(query, context, text, reply_markup=None, photo_url=None):
     """
@@ -261,11 +306,8 @@ async def render(query, context, text, reply_markup=None, photo_url=None):
         caption = text
         if caption and len(caption) > CAPTION_LIMIT:
             caption = caption[:CAPTION_LIMIT - 20] + "\n…（内容过长已截断）"
-        try:
-            sent = await context.bot.send_photo(
-                chat_id=chat_id, photo=photo_url, caption=caption, reply_markup=reply_markup
-            )
-        except BadRequest:
+        sent = await send_photo_safe(context, chat_id, photo_url, caption, reply_markup)
+        if sent is None:
             sent = await context.bot.send_message(
                 chat_id=chat_id, text=text + "\n\n⚠️ 图片加载失败", reply_markup=reply_markup
             )

@@ -3,6 +3,7 @@ import csv
 import io
 import math
 import os
+import re
 import time
 import traceback
 from datetime import datetime, timezone, timedelta
@@ -12,6 +13,7 @@ from telegram import (
     Update,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    InputMediaPhoto,
     ReplyKeyboardMarkup
 )
 from telegram.error import BadRequest, TelegramError
@@ -49,6 +51,7 @@ PAGE_SIZE        = 6
 DELETE_AFTER     = 300   # 群里消息5分钟后自动删除
 REFRESH_SECONDS  = 300   # 后台自动刷新表格间隔（5分钟）
 MIN_REFRESH_GAP  = 20    # /refresh 手动刷新最小间隔（秒）
+MAX_IMAGES       = 10    # 每个商家最多图片数（Telegram 相册上限）
 CAPTION_LIMIT    = 1024  # Telegram 图片说明文字上限
 
 # 成员资格缓存：只缓存「是成员」的结果，避免用户加群后还要等缓存过期才能用
@@ -60,6 +63,13 @@ MEMBER_STATUSES = {"creator", "administrator", "member", "restricted"}
 
 def _csv_url(gid: str) -> str:
     return f"https://docs.google.com/spreadsheets/d/{SHEET_ID}/export?format=csv&gid={gid}"
+
+
+def parse_images(raw) -> list:
+    """「图片」单元格支持多个链接：换行、空格或逗号分隔，去重后最多取 MAX_IMAGES 张"""
+    parts = re.split(r"[\s，、；;]+|,(?=https?://)", (raw or "").strip())
+    urls = list(dict.fromkeys(p.strip(",") for p in parts if p.strip(",")))
+    return urls[:MAX_IMAGES]
 
 
 # ── 全局数据缓存 ───────────────────────────────────
@@ -83,7 +93,7 @@ class DataStore:
                 cat = (row.get("分类") or "").strip()
                 name = (row.get("名称") or "").strip()
                 contact = (row.get("详情") or "").strip()
-                image = (row.get("图片") or "").strip()
+                images = parse_images(row.get("图片"))
                 if not cat or not name:
                     continue
                 if cat not in new_categories:
@@ -92,7 +102,7 @@ class DataStore:
                 new_merchants.setdefault(idx, []).append({
                     "name": name,
                     "contact": contact or "暂无详情",
-                    "image": image
+                    "images": images
                 })
 
             new_buttons = []
@@ -262,7 +272,7 @@ async def send_photo_safe(context, chat_id, url, caption, reply_markup):
     try:
         sent = await context.bot.send_photo(
             chat_id=chat_id, photo=_photo_file_ids.get(url, url),
-            caption=caption, reply_markup=reply_markup
+            caption=caption, reply_markup=reply_markup, read_timeout=60
         )
     except TelegramError as e:
         print(f"[WARN] 图片链接直发失败，改为下载后上传 url={url}: {e}")
@@ -282,17 +292,54 @@ async def send_photo_safe(context, chat_id, url, caption, reply_markup):
     return sent
 
 
+# ── 发送多张图片（相册）────────────────────────────
+_album_msgs = {}  # {(chat_id, 按钮消息id): [相册消息id, ...]}，返回时一并删除
+
+
+async def send_album_safe(context, chat_id, urls) -> list:
+    """返回成功发出的图片消息列表；个别图片坏了不影响其他图片"""
+    try:
+        sent = list(await context.bot.send_media_group(
+            chat_id=chat_id,
+            media=[InputMediaPhoto(_photo_file_ids.get(u, u)) for u in urls],
+            read_timeout=60, write_timeout=60
+        ))
+        for u, m in zip(urls, sent):
+            if m.photo:
+                _photo_file_ids[u] = m.photo[-1].file_id
+        return sent
+    except TelegramError as e:
+        print(f"[WARN] 相册发送失败，改为逐张发送: {e}")
+
+    sent = []
+    for u in urls:
+        m = await send_photo_safe(context, chat_id, u, None, None)
+        if m:
+            sent.append(m)
+    return sent
+
+
 # ── 统一渲染：自动处理 文字⇄图片 之间的切换 ──────────
-async def render(query, context, text, reply_markup=None, photo_url=None):
+async def render(query, context, text, reply_markup=None, photo_urls=None):
     """
     text 屏幕和图片屏幕之间无法直接编辑切换，所以：
     - 文字 -> 文字：原地编辑（不闪烁）
     - 涉及图片的任何切换：删除旧消息 + 发新消息
+    - 多张图片：先发相册，再发一条带按钮的文字（相册本身不能带按钮）
     """
     chat_id = query.message.chat_id
+    photo_urls = photo_urls or []
+
+    # 离开多图页面时，把相册一起删掉
+    for mid in _album_msgs.pop((chat_id, query.message.message_id), []):
+        try:
+            await context.bot.delete_message(chat_id=chat_id, message_id=mid)
+        except Exception:
+            pass
+
     is_photo_msg = bool(query.message.photo)
 
-    if not photo_url and not is_photo_msg:
+    if not photo_urls and not is_photo_msg:
         await safe_edit(query, text, reply_markup=reply_markup)
         return
 
@@ -302,11 +349,22 @@ async def render(query, context, text, reply_markup=None, photo_url=None):
         pass
 
     sent = None
-    if photo_url:
+    album = []
+    if len(photo_urls) > 1:
+        album = await send_album_safe(context, chat_id, photo_urls)
+        failed = len(photo_urls) - len(album)
+        if failed:
+            text += f"\n\n⚠️ 有 {failed} 张图片加载失败"
+        sent = await context.bot.send_message(chat_id=chat_id, text=text, reply_markup=reply_markup)
+        if album:
+            if len(_album_msgs) > 1000:
+                _album_msgs.pop(next(iter(_album_msgs)))
+            _album_msgs[(chat_id, sent.message_id)] = [m.message_id for m in album]
+    elif photo_urls:
         caption = text
         if caption and len(caption) > CAPTION_LIMIT:
             caption = caption[:CAPTION_LIMIT - 20] + "\n…（内容过长已截断）"
-        sent = await send_photo_safe(context, chat_id, photo_url, caption, reply_markup)
+        sent = await send_photo_safe(context, chat_id, photo_urls[0], caption, reply_markup)
         if sent is None:
             sent = await context.bot.send_message(
                 chat_id=chat_id, text=text + "\n\n⚠️ 图片加载失败", reply_markup=reply_markup
@@ -316,6 +374,8 @@ async def render(query, context, text, reply_markup=None, photo_url=None):
 
     if sent and chat_id and query.message.chat.type in ("group", "supergroup"):
         schedule_delete(context, chat_id, sent.message_id)
+        for m in album:
+            schedule_delete(context, chat_id, m.message_id)
 
 
 # ── 键盘构建（全部来自 store）──────────────────────
@@ -580,7 +640,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await render(
                 query, context, text,
                 reply_markup=detail_keyboard(cat_idx, page),
-                photo_url=merchant.get("image") or None
+                photo_urls=merchant.get("images")
             )
             return
 

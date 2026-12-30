@@ -76,7 +76,7 @@ def parse_images(raw) -> list:
 class DataStore:
     def __init__(self):
         self.categories = []        # ["🛍️ 购物百货", "📦 快递包裹", ...] 顺序=表格首次出现顺序
-        self.merchants_by_cat = {}  # {cat_idx: [{"name":.., "contact":.., "image":..}, ...]}
+        self.merchants_by_cat = {}  # {cat_idx: [{"name":.., "contact":.., "images":[..]}, ...]}
         self.buttons = []           # [{"label":.., "reply":.., "group_only":bool}, ...]
         self.last_refresh = 0
         self.last_error = None
@@ -296,26 +296,59 @@ async def send_photo_safe(context, chat_id, url, caption, reply_markup):
 _album_msgs = {}  # {(chat_id, 按钮消息id): [相册消息id, ...]}，返回时一并删除
 
 
-async def send_album_safe(context, chat_id, urls) -> list:
-    """返回成功发出的图片消息列表；个别图片坏了不影响其他图片"""
-    try:
-        sent = list(await context.bot.send_media_group(
+async def _send_album(context, chat_id, items, caption) -> list:
+    """items: [(url, 链接/file_id/图片内容), ...]；说明文字挂在第一张上，显示在整组图片下方"""
+    if len(items) == 1:  # 相册至少要 2 张
+        msgs = [await context.bot.send_photo(
+            chat_id=chat_id, photo=items[0][1], caption=caption,
+            read_timeout=60, write_timeout=60
+        )]
+    else:
+        msgs = list(await context.bot.send_media_group(
             chat_id=chat_id,
-            media=[InputMediaPhoto(_photo_file_ids.get(u, u)) for u in urls],
+            media=[InputMediaPhoto(p, caption=caption if i == 0 else None)
+                   for i, (_, p) in enumerate(items)],
             read_timeout=60, write_timeout=60
         ))
-        for u, m in zip(urls, sent):
-            if m.photo:
-                _photo_file_ids[u] = m.photo[-1].file_id
-        return sent
+    for (url, _), m in zip(items, msgs):
+        if m.photo:
+            _photo_file_ids[url] = m.photo[-1].file_id
+    return msgs
+
+
+async def send_album_safe(context, chat_id, urls, caption) -> list:
+    """返回成功发出的图片消息列表；个别图片坏了不影响其他图片"""
+    try:
+        return await _send_album(
+            context, chat_id, [(u, _photo_file_ids.get(u, u)) for u in urls], caption
+        )
     except TelegramError as e:
-        print(f"[WARN] 相册发送失败，改为逐张发送: {e}")
+        print(f"[WARN] 相册链接直发失败，改为下载后上传: {e}")
+
+    for u in urls:
+        _photo_file_ids.pop(u, None)
+    results = await asyncio.gather(
+        *(asyncio.to_thread(_download_image, u) for u in urls), return_exceptions=True
+    )
+    items = []
+    for u, res in zip(urls, results):
+        if isinstance(res, Exception):
+            print(f"[ERROR] 图片下载失败 url={u}: {res}")
+        else:
+            items.append((u, res))
+    if not items:
+        return []
+    try:
+        return await _send_album(context, chat_id, items, caption)
+    except TelegramError as e:
+        print(f"[WARN] 相册上传失败，改为逐张发送: {e}")
 
     sent = []
-    for u in urls:
-        m = await send_photo_safe(context, chat_id, u, None, None)
-        if m:
-            sent.append(m)
+    for item in items:
+        try:
+            sent += await _send_album(context, chat_id, [item], None if sent else caption)
+        except TelegramError as e:
+            print(f"[ERROR] 图片上传失败 url={item[0]}: {e}")
     return sent
 
 
@@ -325,7 +358,7 @@ async def render(query, context, text, reply_markup=None, photo_urls=None):
     text 屏幕和图片屏幕之间无法直接编辑切换，所以：
     - 文字 -> 文字：原地编辑（不闪烁）
     - 涉及图片的任何切换：删除旧消息 + 发新消息
-    - 多张图片：先发相册，再发一条带按钮的文字（相册本身不能带按钮）
+    - 多张图片：商家详情写在相册下方，再发一条带按钮的短消息（相册本身不能带按钮）
     """
     chat_id = query.message.chat_id
     photo_urls = photo_urls or []
@@ -351,7 +384,11 @@ async def render(query, context, text, reply_markup=None, photo_urls=None):
     sent = None
     album = []
     if len(photo_urls) > 1:
-        album = await send_album_safe(context, chat_id, photo_urls)
+        # 详情超过图片说明上限时，改放到按钮那条消息里，避免被截断
+        fits = len(text) <= CAPTION_LIMIT
+        album = await send_album_safe(context, chat_id, photo_urls, text if fits else None)
+        if album and fits:
+            text = "👇 请选择"
         failed = len(photo_urls) - len(album)
         if failed:
             text += f"\n\n⚠️ 有 {failed} 张图片加载失败"

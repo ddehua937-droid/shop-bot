@@ -45,6 +45,11 @@ ADMIN_USER_IDS = {
     uid.strip() for uid in os.getenv("ADMIN_USER_IDS", "").split(",") if uid.strip()
 }
 
+# 图片预加载用的会话：默认用第一个管理员的私聊，也可以单独指定
+CACHE_CHAT_ID = os.getenv("CACHE_CHAT_ID", "").strip() or next(
+    (u.strip() for u in os.getenv("ADMIN_USER_IDS", "").split(",") if u.strip()), ""
+)
+
 ARMENIA_TZ = timezone(timedelta(hours=4))  # 用于「今天」的日期判断
 
 PAGE_SIZE        = 6
@@ -280,12 +285,13 @@ def _download_image(url: str) -> bytes:
     return resp.content
 
 
-async def send_photo_safe(context, chat_id, url, caption, reply_markup):
+async def send_photo_safe(context, chat_id, url, caption, reply_markup, silent=False):
     """成功返回消息，全部失败返回 None"""
     try:
         sent = await context.bot.send_photo(
             chat_id=chat_id, photo=_photo_file_ids.get(url, url),
-            caption=caption, reply_markup=reply_markup, read_timeout=60
+            caption=caption, reply_markup=reply_markup, read_timeout=60,
+            disable_notification=silent
         )
     except TelegramError as e:
         print(f"[WARN] 图片链接直发失败，改为下载后上传 url={url}: {e}")
@@ -295,7 +301,7 @@ async def send_photo_safe(context, chat_id, url, caption, reply_markup):
             sent = await context.bot.send_photo(
                 chat_id=chat_id, photo=content,
                 caption=caption, reply_markup=reply_markup,
-                write_timeout=60, read_timeout=60
+                write_timeout=60, read_timeout=60, disable_notification=silent
             )
         except Exception as e2:
             print(f"[ERROR] 图片下载/上传失败 url={url}: {e2}")
@@ -303,6 +309,46 @@ async def send_photo_safe(context, chat_id, url, caption, reply_markup):
     if sent.photo:
         _photo_file_ids[url] = sent.photo[-1].file_id
     return sent
+
+
+# ── 图片预加载 ─────────────────────────────────────
+# Telegram 只有在图片发送过一次后才会给 file_id，之后再发就很快。
+# 所以提前把图片静音发到管理员私聊，拿到 file_id 后立刻删除。
+_preload_failed = {}  # {图片链接: 失败次数}
+_preloading = False
+
+
+async def preload_images(context):
+    global _preloading
+    if _preloading or not CACHE_CHAT_ID:
+        return
+    _preloading = True
+    try:
+        urls = list(dict.fromkeys(
+            u for items in store.merchants_by_cat.values() for m in items for u in m["images"]
+        ))
+        todo = [u for u in urls if u not in _photo_file_ids and _preload_failed.get(u, 0) < 3]
+        if not todo:
+            return
+        try:
+            await context.bot.send_chat_action(chat_id=CACHE_CHAT_ID, action="upload_photo")
+        except TelegramError as e:
+            print(f"[WARN] 图片预加载跳过，管理员需要先私聊机器人发 /start: {e}")
+            return
+        started, ok = time.time(), 0
+        for u in todo:
+            if u in _photo_file_ids:
+                continue
+            msg = await send_photo_safe(context, CACHE_CHAT_ID, u, None, None, silent=True)
+            if msg:
+                ok += 1
+                await _delete_messages(context, CACHE_CHAT_ID, [msg.message_id])
+            else:
+                _preload_failed[u] = _preload_failed.get(u, 0) + 1
+            await asyncio.sleep(1)  # 避免触发 Telegram 频率限制
+        print(f"[INFO] 图片预加载完成：成功 {ok}/{len(todo)} 张，用时 {time.time() - started:.0f} 秒")
+    finally:
+        _preloading = False
 
 
 # ── 发送多张图片（相册）────────────────────────────
@@ -596,6 +642,8 @@ async def refresh_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     ok = await asyncio.to_thread(store.refresh)
     if ok:
+        _preload_failed.clear()
+        run_bg(context, preload_images(context))
         total = sum(len(v) for v in store.merchants_by_cat.values())
         await update.message.reply_text(
             f"✅ 已刷新：{len(store.categories)}个分类，"
@@ -766,6 +814,11 @@ async def _handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ── 后台定时刷新 ───────────────────────────────────
 async def _periodic_refresh(context: ContextTypes.DEFAULT_TYPE):
     await asyncio.to_thread(store.refresh)
+    await preload_images(context)
+
+
+async def _startup_preload(context: ContextTypes.DEFAULT_TYPE):
+    await preload_images(context)
 
 
 # ── 启动 ───────────────────────────────────────────
@@ -790,6 +843,8 @@ def main():
         interval=REFRESH_SECONDS,
         first=REFRESH_SECONDS
     )
+
+    app.job_queue.run_once(_startup_preload, when=3)
 
     print("✅ 机器人启动成功")
     if REQUIRED_GROUP_ID:

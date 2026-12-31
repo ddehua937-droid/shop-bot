@@ -145,6 +145,19 @@ def is_group(update: Update) -> bool:
     return update.effective_chat.type in ("group", "supergroup")
 
 
+def run_bg(context, coro):
+    """放到后台执行，不让用户等"""
+    context.application.create_task(coro)
+
+
+async def _delete_messages(context, chat_id, message_ids):
+    for mid in message_ids:
+        try:
+            await context.bot.delete_message(chat_id=chat_id, message_id=mid)
+        except Exception:
+            pass
+
+
 async def _do_delete(context: ContextTypes.DEFAULT_TYPE):
     try:
         await context.bot.delete_message(
@@ -360,27 +373,26 @@ async def render(query, context, text, reply_markup=None, photo_urls=None):
     - 涉及图片的任何切换：删除旧消息 + 发新消息
     - 多张图片：商家详情写在相册下方，再发一条带按钮的短消息（相册本身不能带按钮）
     """
-    chat_id = query.message.chat_id
+    chat_id = query.message.chat.id
+    old_id = query.message.message_id
     photo_urls = photo_urls or []
+    # 太久以前的消息 Telegram 不再提供内容，只能发新消息
+    accessible = getattr(query.message, "is_accessible", True)
+    is_photo_msg = bool(getattr(query.message, "photo", None))
 
     # 离开多图页面时，把相册一起删掉
-    for mid in _album_msgs.pop((chat_id, query.message.message_id), []):
+    to_delete = _album_msgs.pop((chat_id, old_id), [])
+
+    if accessible and not photo_urls and not is_photo_msg:
         try:
-            await context.bot.delete_message(chat_id=chat_id, message_id=mid)
-        except Exception:
-            pass
+            await safe_edit(query, text, reply_markup=reply_markup)
+            if to_delete:
+                run_bg(context, _delete_messages(context, chat_id, to_delete))
+            return
+        except BadRequest as e:
+            print(f"[WARN] 旧消息无法编辑，改为发新消息: {e}")
 
-    is_photo_msg = bool(query.message.photo)
-
-    if not photo_urls and not is_photo_msg:
-        await safe_edit(query, text, reply_markup=reply_markup)
-        return
-
-    try:
-        await query.message.delete()
-    except Exception:
-        pass
-
+    # 先发新消息，再到后台删旧消息，用户能更快看到内容
     sent = None
     album = []
     if len(photo_urls) > 1:
@@ -408,6 +420,8 @@ async def render(query, context, text, reply_markup=None, photo_urls=None):
             )
     else:
         sent = await context.bot.send_message(chat_id=chat_id, text=text, reply_markup=reply_markup)
+
+    run_bg(context, _delete_messages(context, chat_id, to_delete + [old_id]))
 
     if sent and chat_id and query.message.chat.type in ("group", "supergroup"):
         schedule_delete(context, chat_id, sent.message_id)
@@ -449,6 +463,22 @@ def reply_menu(is_group_chat: bool) -> ReplyKeyboardMarkup:
     if not rows:
         rows = [["⏳ 数据加载中，请稍后"]]
     return ReplyKeyboardMarkup(rows, resize_keyboard=True)
+
+
+_menu_versions = {}  # {user_id: 菜单内容}，用来判断用户的底部菜单是不是最新
+
+
+def menu_version() -> tuple:
+    return (tuple(store.categories),
+            tuple(b["label"] for b in store.buttons if not b.get("group_only")))
+
+
+async def send_latest_menu(update, user_id, text):
+    """底部菜单存在用户手机上，只有发一条新消息才能换掉"""
+    if not store.categories and not store.buttons:
+        return  # 表格还没读到，不要用空菜单覆盖
+    await update.message.reply_text(text, reply_markup=reply_menu(False), disable_notification=True)
+    _menu_versions[user_id] = menu_version()
 
 
 def main_menu_keyboard() -> InlineKeyboardMarkup:
@@ -507,7 +537,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(join_required_text())
         return
 
-    await log_usage(update, context)
+    run_bg(context, log_usage(update, context))
 
     in_group = is_group(update)
     greeting = "📢 欢迎，点击下方按钮👇" if in_group else "📢 功能导航，请选择👇"
@@ -517,6 +547,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
     if in_group:
         schedule_delete(context, msg.chat_id, msg.message_id)
+    else:
+        _menu_versions[user_id] = menu_version()
 
 
 # ── /groupid（查看当前会话ID，方便配置 REQUIRED_GROUP_ID）──
@@ -580,7 +612,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(join_required_text())
         return
 
-    await log_usage(update, context)
+    run_bg(context, log_usage(update, context))
 
     text = update.message.text
     in_group = is_group(update)
@@ -592,6 +624,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"{text}，点击查看详情👇",
             reply_markup=merchant_keyboard(cat_idx, 0)
         )
+        if _menu_versions.get(user_id) != menu_version():
+            await send_latest_menu(update, user_id, "🔄 菜单已更新到最新版")
         return
 
     for b in store.buttons:
@@ -604,11 +638,39 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             msg = await update.message.reply_text(b["reply"])
             if in_group:
                 schedule_delete(context, msg.chat_id, msg.message_id)
+            elif _menu_versions.get(user_id) != menu_version():
+                await send_latest_menu(update, user_id, "🔄 菜单已更新到最新版")
             return
+
+    # 走到这里说明按钮文字对不上，多半是旧版菜单
+    if not in_group:
+        await send_latest_menu(update, user_id, "🔄 菜单已更新，请重新点击下方按钮👇")
+    elif text in store.categories or any(text == b["label"] for b in store.buttons):
+        msg = await update.message.reply_text("🔄 菜单已更新，请重新点击下方按钮👇", reply_markup=reply_menu(True))
+        schedule_delete(context, msg.chat_id, msg.message_id)
 
 
 # ── Inline 按钮回调 ────────────────────────────────
+_busy = set()  # 正在处理的消息，防止连点重复发送
+
+
 async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not query.message:
+        await query.answer("消息已过期，请发送 /start", show_alert=True)
+        return
+    key = (query.message.chat.id, query.message.message_id)
+    if key in _busy:
+        await query.answer("正在加载，请稍候…")
+        return
+    _busy.add(key)
+    try:
+        await _handle_button(update, context)
+    finally:
+        _busy.discard(key)
+
+
+async def _handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     data = query.data
 
@@ -617,7 +679,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer("🔒 请先加入指定群组才能使用", show_alert=True)
         return
 
-    await log_usage(update, context)
+    run_bg(context, log_usage(update, context))
 
     try:
         if data == "noop":
@@ -631,12 +693,20 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         parts = data.split(":", 2)
 
+        # 旧版本留下的按钮：直接换成最新菜单
+        if not (len(parts) == 3 and parts[0] in ("C", "M")
+                and parts[1].isdigit() and parts[2].isdigit()):
+            await query.answer("菜单已更新")
+            await render(query, context, "🔄 菜单已更新，请重新选择👇", reply_markup=main_menu_keyboard())
+            return
+
         # ── 分类列表 ──
         if parts[0] == "C" and len(parts) == 3:
             cat_idx = int(parts[1])
             page = int(parts[2])
             if cat_idx >= len(store.categories):
-                await query.answer("分类已更新，请返回主菜单", show_alert=True)
+                await query.answer("菜单已更新")
+                await render(query, context, "🔄 菜单已更新，请重新选择👇", reply_markup=main_menu_keyboard())
                 return
             title = store.categories[cat_idx]
             await query.answer()
@@ -663,12 +733,14 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             idx = int(parts[2])
             items = store.merchants_by_cat.get(cat_idx, [])
             if cat_idx >= len(store.categories) or idx >= len(items):
-                await query.answer("该信息不存在，请返回主菜单", show_alert=True)
+                await query.answer("菜单已更新")
+                await render(query, context, "🔄 菜单已更新，请重新选择👇", reply_markup=main_menu_keyboard())
                 return
             merchant = items[idx]
             page = idx // PAGE_SIZE
             title = store.categories[cat_idx]
-            await query.answer()
+            loading = any(u not in _photo_file_ids for u in merchant["images"])
+            await query.answer("图片加载中…" if loading else None)
             text = (
                 f"📋 {merchant['name']}\n\n"
                 f"🔎 详情：\n{merchant['contact']}\n\n"
@@ -705,7 +777,7 @@ def main():
 
     store.refresh()  # 启动时先加载一次
 
-    app = Application.builder().token(BOT_TOKEN).build()
+    app = Application.builder().token(BOT_TOKEN).concurrent_updates(True).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("refresh", refresh_cmd))
     app.add_handler(CommandHandler("groupid", groupid_cmd))
